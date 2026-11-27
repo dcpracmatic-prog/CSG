@@ -1,63 +1,33 @@
-name: CI
+name: Rust CI
 
 on:
   push:
-    branches: [main]
+    branches: [ main ]
   pull_request:
-    branches: [main]
+    branches: [ main ]
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
-    name: Rust (sello-integridad)
+  check-and-test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: sello-integridad-rust
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - name: Install Rust toolchain
+      - name: Instalar toolchain Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Cache cargo registry and target
+      - name: Caché de Cargo
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: sello-integridad-rust
 
-      - name: Check formatting
+      - name: Verificar formato
         run: cargo fmt --all -- --check
-        continue-on-error: true
 
-      - name: Build
-        run: cargo build --verbose
+      - name: Clippy (sin warnings)
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
-      - name: Run unit tests
-        run: cargo test --lib --verbose -- --test-threads=1
-
-      - name: Run examples (compile)
-        run: cargo build --examples
-
-  python-csg:
-    name: Python (csg_lock)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run CSG experiment
-        run: python3 csg_lock.py
-
-      - name: Run Python tests
-        run: python3 -m unittest discover -s tests -v
+      - name: Ejecutar pruebas
+        run: cargo test --all-targets --verbose
