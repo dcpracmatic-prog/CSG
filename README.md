@@ -1,5 +1,4 @@
-[![CI](https://github.com/dcpracmatic-prog/CSG/actions/workflows/ci.yml/badge.svg)](https://github.com/dcpracmatic-prog/CSG/actions/workflows/ci.yml)
-
+[![Rust CI](https://github.com/dcpracmatic-prog/CSG/actions/workflows/ci.yml/badge.svg)](https://github.com/dcpracmatic-prog/CSG/actions/workflows/ci.yml)
 # CSG — Sello de Integridad (Rust)
 
 Sello criptográfico de integridad para activos de ingeniería: firmas
