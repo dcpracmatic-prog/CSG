@@ -12,6 +12,26 @@ path = "src/main.rs"
 [dependencies]
 sello_integridad = { path = "../sello-integridad-rust" }
 serde_json = "1.0"
+# Solo para el EJEMPLO ORCID/arXiv (GET públicos, sin llave).
+# Opcional: sin la feature "attest" el sidecar compila sin rustls
+# ni sin rustls-native-certs ni webpki-roots.
+# El cliente HTTP es propio (identidad_http.rs, std + rustls): ureq
+# 2.12 se quitó porque en este sandbox su túnel CONNECT + TLS se
+# cerraba al leer la respuesta, mientras que el mismo CONNECT y el
+# mismo handshake rustls hechos a mano funcionan. El cliente lee el
+# proxy del entorno (HTTPS_PROXY/HTTP_PROXY, NO_PROXY) y respeta
+# las CAs del sistema (rustls-native-certs: SSL_CERT_FILE y almacén
+# del sistema) + raíces webpki de respaldo. Eso es lo que hace falta
+# en un entorno con proxy de salida que re-firma el TLS con su propia
+# CA. No se desactiva ninguna verificación: un certificado que ni el
+# sistema ni webpki confían sigue rechazándose.
+rustls = { version = "0.23", optional = true }
+rustls-native-certs = { version = "0.7", optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[features]
+default = ["attest"]
+attest = ["dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
 
 [dev-dependencies]
 sello_integridad = { path = "../sello-integridad-rust" }
@@ -19,3 +39,7 @@ serde_json = "1.0"
 
 [profile.release]
 opt-level = 3
+
+[[bin]]
+name = "csg-generar-clave"
+path = "src/bin/csg_generar_clave.rs"

@@ -52,8 +52,10 @@ pub enum SelloError {
     #[error("Error de timestamp: {0}")]
     Timestamp(String),
 
-    /// Estructura de protección rota tras umbral de intentos fallidos
-    #[error("Estructura rota: el notario ha sido invalidado por exceso de intentos fallidos")]
+    /// Estructura en enfriamiento temporal tras el umbral de fallos.
+    /// Se recupera sola al expirar el enfriamiento; nunca es
+    /// permanente (decisión de Arturo, 2026-12-06).
+    #[error("Estructura en enfriamiento temporal por exceso de intentos fallidos; se recupera sola al expirar")]
     EstructuraRota,
 
     /// Operación rechazada por política de conatus (aún no rota)

@@ -1,10 +1,16 @@
-//! Protección por conatus y ruptura estructural (portabilidad parcial CSG)
+//! Protección por conatus y enfriamiento temporal (portabilidad parcial CSG)
 //!
 //! Cada intento fallido de sellado:
 //! 1. Incrementa el conatus (endurecimiento exponencial).
 //! 2. Registra una huella cifrada del intento (AES-GCM + Argon2).
-//! 3. Tras un umbral configurable, marca la estructura como rota:
-//!    el notario deja de emitir sellos aceptados.
+//! 3. Tras un umbral configurable, la estructura entra en
+//!    ENFRIAMIENTO temporal: deja de emitir sellos aceptados durante
+//!    `enfriamiento_ms` y luego se recupera SOLA (conatus 1.0,
+//!    0 fallos). Nunca es un cerrojo global irreversible: un error
+//!    transitorio o de validación no puede envenenar el proceso hasta
+//!    el reinicio (decisión de Arturo, 2026-12-06). El enfriamiento
+//!    es por notario (un solo contexto); el retardo por conatus
+//!    (backoff) se aplica en cada intento mientras tanto.
 //!
 //! La clave maestra del damage_log NO reside en el token; se inyecta
 //! en tiempo de ejecución (o desde HSM en el futuro).
@@ -24,15 +30,19 @@ use zeroize::Zeroize;
 
 use crate::error::{Result, SelloError};
 
-/// Política de endurecimiento y ruptura
+/// Política de endurecimiento y enfriamiento temporal
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoliticaConatus {
-    /// Número de fallos que activa la ruptura estructural
+    /// Número de fallos que activa el enfriamiento temporal
     pub umbral_ruptura: u32,
     /// Factor multiplicativo del conatus por cada fallo (p.ej. 1.6)
     pub factor_endurecimiento: f64,
     /// Retardo base en milisegundos (escalado por conatus)
     pub retardo_base_ms: u64,
+    /// Duración del enfriamiento tras alcanzar el umbral, en ms.
+    /// Pasado este tiempo el notario se recupera solo (conatus 1.0,
+    /// 0 fallos). Nunca es irreversible.
+    pub enfriamiento_ms: u64,
 }
 
 impl Default for PoliticaConatus {
@@ -41,8 +51,17 @@ impl Default for PoliticaConatus {
             umbral_ruptura: 5,
             factor_endurecimiento: 1.6,
             retardo_base_ms: 50,
+            enfriamiento_ms: 30_000,
         }
     }
+}
+
+/// Milisegundos desde la época Unix (para el enfriamiento).
+pub fn ahora_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Estado de protección asociado a un notario
@@ -50,7 +69,12 @@ impl Default for PoliticaConatus {
 pub struct EstadoProteccion {
     pub intentos_fallidos: u32,
     pub conatus: f64,
+    /// `true` solo mientras dura el enfriamiento temporal tras el
+    /// umbral. NO es permanente: `revisar_enfriamiento` lo apaga
+    /// solo cuando expira `enfriamiento_hasta_ms`.
     pub estructura_rota: bool,
+    /// Instante (ms Unix) en que termina el enfriamiento, si lo hay.
+    pub enfriamiento_hasta_ms: Option<u64>,
     /// Huellas cifradas: salt(16) || nonce(12) || ciphertext
     pub damage_log: Vec<Vec<u8>>,
 }
@@ -61,6 +85,7 @@ impl Default for EstadoProteccion {
             intentos_fallidos: 0,
             conatus: 1.0,
             estructura_rota: false,
+            enfriamiento_hasta_ms: None,
             damage_log: Vec::new(),
         }
     }
@@ -98,8 +123,12 @@ impl ClaveMaestraDanio {
         Self { bytes }
     }
 
-    /// Derivación Argon2id → clave AES-256
-    fn derivar_clave_aes(&self, salt: &[u8]) -> Result<[u8; 32]> {
+    /// Derivación Argon2id → clave AES-256.
+    /// Pública para que el almacén persistente (`persistencia`) derive
+    /// su clave de cifrado de la misma clave maestra (con su propio
+    /// salt guardado en disco); la huella del damage_log usa otro
+    /// salt aleatorio por huella.
+    pub fn derivar_clave_aes(&self, salt: &[u8]) -> Result<[u8; 32]> {
         // Parámetros moderados: balance seguridad/latencia en servidor
         let params = Params::new(19_456, 2, 1, Some(32))
             .map_err(|e| SelloError::Crypto(format!("Argon2 params: {e}")))?;
@@ -204,7 +233,10 @@ impl GestorProteccion {
     }
 
     pub fn con_defaults() -> Self {
-        Self::nuevo(PoliticaConatus::default(), Some(ClaveMaestraDanio::generar()))
+        Self::nuevo(
+            PoliticaConatus::default(),
+            Some(ClaveMaestraDanio::generar()),
+        )
     }
 
     pub fn politica(&self) -> &PoliticaConatus {
@@ -212,10 +244,14 @@ impl GestorProteccion {
     }
 
     pub fn estado_snapshot(&self) -> EstadoProteccion {
+        self.revisar_enfriamiento();
         self.estado.read().clone()
     }
 
+    /// ¿Está la estructura en enfriamiento ahora mismo? Si el
+    /// enfriamiento ya expiró, se recupera sola antes de responder.
     pub fn estructura_rota(&self) -> bool {
+        self.revisar_enfriamiento();
         self.estado.read().estructura_rota
     }
 
@@ -223,9 +259,57 @@ impl GestorProteccion {
         self.estado.read().conatus
     }
 
-    /// Registra un fallo: sube conatus, cifra huella, posiblemente rompe estructura.
-    /// Devuelve true si la estructura acaba de romperse en esta llamada.
+    /// Milisegundos que quedan de enfriamiento (0 si no hay).
+    pub fn enfriamiento_restante_ms(&self) -> u64 {
+        self.revisar_enfriamiento();
+        let estado = self.estado.read();
+        match (estado.estructura_rota, estado.enfriamiento_hasta_ms) {
+            (true, Some(hasta)) => hasta.saturating_sub(ahora_ms()),
+            _ => 0,
+        }
+    }
+
+    /// Si el enfriamiento expiró, recupera el estado sola (conatus
+    /// 1.0, 0 fallos, fuera de enfriamiento). El damage_log se
+    /// conserva como auditoría. No-Op si no hay enfriamiento o si
+    /// aún no expiró. Se llama antes de cada lectura de estado y
+    /// antes de cada intento de sellado.
+    pub fn revisar_enfriamiento(&self) {
+        let mut estado = self.estado.write();
+        if !estado.estructura_rota {
+            return;
+        }
+        let expirado = match estado.enfriamiento_hasta_ms {
+            Some(hasta) => ahora_ms() >= hasta,
+            // Sin instante guardado (estado viejo): no se puede saber
+            // cuándo empezó; se recupera para no dejar un cerrojo sin
+            // vencimiento heredado.
+            None => true,
+        };
+        if expirado {
+            estado.intentos_fallidos = 0;
+            estado.conatus = 1.0;
+            estado.estructura_rota = false;
+            estado.enfriamiento_hasta_ms = None;
+        }
+    }
+
+    /// Restaura un estado de protección persistido (cadena de
+    /// conatus/damage_log tras un reinicio). Si el enfriamiento
+    /// guardado ya expiró, se recupera en el acto.
+    pub fn restaurar_estado(&self, estado: EstadoProteccion) {
+        *self.estado.write() = estado;
+        self.revisar_enfriamiento();
+    }
+
+    /// Registra un fallo: sube conatus, cifra huella y, al llegar al
+    /// umbral, entra en enfriamiento temporal (nunca irreversible).
+    /// Devuelve true si el enfriamiento acaba de empezar en esta
+    /// llamada. Durante el enfriamiento los fallos no se cuentan ni
+    /// alargan el enfriamiento: es una ventana fija, no un cerrojo
+    /// que el atacante pueda extender fallando más.
     pub fn registrar_fallo(&self, attempt_fingerprint: &[u8]) -> Result<bool> {
+        self.revisar_enfriamiento();
         let mut estado = self.estado.write();
         if estado.estructura_rota {
             return Ok(false);
@@ -246,6 +330,8 @@ impl GestorProteccion {
         let rompio = estado.intentos_fallidos >= self.politica.umbral_ruptura;
         if rompio {
             estado.estructura_rota = true;
+            estado.enfriamiento_hasta_ms =
+                Some(ahora_ms().saturating_add(self.politica.enfriamiento_ms));
         }
         Ok(rompio)
     }
@@ -267,6 +353,7 @@ mod tests {
             umbral_ruptura: 3,
             factor_endurecimiento: 2.0,
             retardo_base_ms: 10,
+            enfriamiento_ms: 60_000,
         };
         let gestor = GestorProteccion::nuevo(politica, Some(ClaveMaestraDanio::generar()));
 
@@ -280,8 +367,56 @@ mod tests {
         assert!(!gestor.registrar_fallo(fp).unwrap());
         assert!((gestor.conatus() - 4.0).abs() < 1e-9);
 
-        assert!(gestor.registrar_fallo(fp).unwrap()); // 3er fallo -> ruptura
+        assert!(gestor.registrar_fallo(fp).unwrap()); // 3er fallo -> enfriamiento
         assert!(gestor.estructura_rota());
+        assert!(gestor.enfriamiento_restante_ms() > 0);
+        // Durante el enfriamiento los fallos no cuentan ni lo alargan.
+        assert!(!gestor.registrar_fallo(fp).unwrap());
+        assert_eq!(gestor.estado_snapshot().intentos_fallidos, 3);
+    }
+
+    #[test]
+    fn test_enfriamiento_se_recupera_solo() {
+        // Decisión de Arturo (2026-12-06): un error transitorio no
+        // debe envenenar el proceso hasta el reinicio. Tras expirar
+        // el enfriamiento, el gestor vuelve solo a conatus 1.0.
+        let politica = PoliticaConatus {
+            umbral_ruptura: 2,
+            factor_endurecimiento: 2.0,
+            retardo_base_ms: 0,
+            enfriamiento_ms: 50,
+        };
+        let gestor = GestorProteccion::nuevo(politica, Some(ClaveMaestraDanio::generar()));
+        let fp = b"intento-1";
+        assert!(!gestor.registrar_fallo(fp).unwrap());
+        assert!(gestor.registrar_fallo(fp).unwrap());
+        assert!(gestor.estructura_rota());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!gestor.estructura_rota());
+        assert!((gestor.conatus() - 1.0).abs() < 1e-9);
+        assert_eq!(gestor.estado_snapshot().intentos_fallidos, 0);
+        // Y vuelve a contar desde cero (no queda "marcado").
+        assert!(!gestor.registrar_fallo(fp).unwrap());
+        assert_eq!(gestor.estado_snapshot().intentos_fallidos, 1);
+    }
+
+    #[test]
+    fn test_restaurar_estado_con_enfriamiento_expirado() {
+        let politica = PoliticaConatus {
+            umbral_ruptura: 2,
+            factor_endurecimiento: 2.0,
+            retardo_base_ms: 0,
+            enfriamiento_ms: 30_000,
+        };
+        let gestor = GestorProteccion::nuevo(politica, None);
+        let mut viejo = EstadoProteccion::nuevo();
+        viejo.intentos_fallidos = 2;
+        viejo.conatus = 4.0;
+        viejo.estructura_rota = true;
+        viejo.enfriamiento_hasta_ms = Some(1); // expirado hace años
+        gestor.restaurar_estado(viejo);
+        assert!(!gestor.estructura_rota());
+        assert!((gestor.conatus() - 1.0).abs() < 1e-9);
     }
 
     #[test]
@@ -292,7 +427,7 @@ mod tests {
         let plain = descifrar_huella(&master, &blob).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert_eq!(v["attempt_no"], 1);
-        assert!(v["fp"].as_str().unwrap().len() > 0);
+        assert!(!v["fp"].as_str().unwrap().is_empty());
     }
 
     #[test]

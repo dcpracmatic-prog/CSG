@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+  <id>https://arxiv.org/api/query?id_list=9912.99999</id>
+  <title>arXiv Query: search_query=&amp;id_list=9912.99999&amp;start=0&amp;max_results=1</title>
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <entry>
+    <id>http://arxiv.org/abs/9912.99999v1</id>
+    <title>Un paper ficticio de ejemplo para probar el sello</title>
+    <updated>1999-12-31T00:00:00Z</updated>
+    <published>1999-12-31T00:00:00Z</published>
+    <summary>Resumen ficticio de ejemplo, inventado para probar el parseo de arXiv sin usar ningún paper real.</summary>
+    <author><name>Ana Ejemplo</name></author>
+    <author><name>Luis Prueba</name></author>
+    <category term="cs.CR" scheme="http://arxiv.org/schemas/atom"/>
+  </entry>
+</feed>
