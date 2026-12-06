@@ -27,17 +27,27 @@ pub fn decode(input: &str) -> Result<Vec<u8>, String> {
     if limpio.is_empty() {
         return Ok(Vec::new());
     }
-    if limpio.len() % 4 != 0 {
+    if !limpio.len().is_multiple_of(4) {
         return Err("longitud base64 no múltiplo de 4".to_string());
     }
     let mut out = Vec::with_capacity(limpio.len() * 3 / 4);
-    for grupo in limpio.chunks_exact(4) {
+    let num_grupos = limpio.len() / 4;
+    for (idx, grupo) in limpio.as_chunks::<4>().0.iter().enumerate() {
         let relleno = grupo.iter().filter(|&&b| b == b'=').count();
         if relleno > 2 {
             return Err("relleno base64 inválido".to_string());
         }
-        // El relleno solo puede ir al final del último grupo.
+        // El relleno solo puede ir en el último grupo: antes se aceptaba
+        // `=` en mitad de la cadena (p. ej. "AB==AB==").
+        if relleno > 0 && idx + 1 != num_grupos {
+            return Err("relleno base64 fuera del último grupo".to_string());
+        }
+        // El relleno solo puede ir al final del último grupo, y
+        // como sufijo: un `=` en la posición 2 exige otro en la 3.
         if grupo[0] == b'=' || grupo[1] == b'=' {
+            return Err("relleno base64 en posición inválida".to_string());
+        }
+        if grupo[2] == b'=' && grupo[3] != b'=' {
             return Err("relleno base64 en posición inválida".to_string());
         }
         let mut n: u32 = 0;
@@ -94,7 +104,16 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for datos in [&b""[..], b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar", b"\x00\xff\x10\x80"] {
+        for datos in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            b"\x00\xff\x10\x80",
+        ] {
             let cod = encode(datos);
             assert_eq!(decode(&cod).unwrap(), datos, "roundtrip de {datos:?}");
         }
@@ -107,5 +126,8 @@ mod tests {
         assert!(decode("abc").is_err()); // longitud no múltiplo de 4
         assert!(decode("a=== ").is_err());
         assert!(decode("a!b=").is_err());
+        assert!(decode("AB==AB==").is_err()); // relleno fuera del último grupo
+        assert!(decode("AB=AAB=").is_err()); // relleno en posición 2 fuera del final
+        assert!(decode("AB=A").is_err()); // relleno en mitad del grupo
     }
 }

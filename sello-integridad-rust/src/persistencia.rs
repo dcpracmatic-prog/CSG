@@ -10,15 +10,43 @@
 //! solo bloque es atómico a nivel de página, y un corte de energía a
 //! mitad de escritura dejaría como máximo una última línea truncada,
 //! que `cargar_todos` detecta y descarta (ver `cargar_todos`).
+//!
+//! Dos modos (decisión de Arturo, 2026-12-06):
+//! * Texto (`abrir`): sin cifrar, solo para pruebas y funciones
+//!   puras (estado efímero o temporal). Es el modo que usan los
+//!   tests de este crate.
+//! * Cifrado (`abrir_cifrado`): todo lo persistido — cadena de
+//!   sellos, autorizados y estado de protección (conatus +
+//!   damage_log) — se cifra con AES-256-GCM. La clave se deriva una
+//!   sola vez de la clave maestra con Argon2id y un salt guardado
+//!   en disco (`clave-salt`); cada registro lleva su propio nonce
+//!   aleatorio. Es el modo que usa el sidecar cuando `CSG_DATA_DIR`
+//!   está configurado (que además exige clave maestra).
+//!
+//! En ambos modos el directorio queda en 0700 y los archivos en
+//! 0600 (Unix), y un archivo `formato` registra el modo para no
+//! leer un almacén con el modo equivocado en silencio.
 
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroize;
 
 use crate::crypto::{sha3_256, to_hex};
 use crate::error::{Result, SelloError};
+use crate::proteccion::{ClaveMaestraDanio, EstadoProteccion};
 use crate::sello::Sello;
+
+/// Formato de un almacén sin cifrar.
+const FORMATO_TEXTO: &str = "texto-v1";
+/// Formato de un almacén cifrado (AES-256-GCM por registro).
+const FORMATO_CIFRADO: &str = "cifrado-v1";
 
 /// Almacén persistente de sellos con verificación de integridad
 ///
@@ -37,8 +65,64 @@ pub struct AlmacenSellos {
     /// es pequeño y cambia con poca frecuencia)
     archivo_autorizados: PathBuf,
 
-    /// Archivo de índice (reservado para búsqueda rápida futura)
-    archivo_indice: PathBuf,
+    /// Archivo de estado de protección (conatus + damage_log)
+    archivo_proteccion: PathBuf,
+
+    /// Clave AES-256 del almacén (modo cifrado). `None` = modo texto.
+    /// Se zeroiza al destruir el almacén.
+    clave_aes: Option<[u8; 32]>,
+}
+
+impl Drop for AlmacenSellos {
+    fn drop(&mut self) {
+        if let Some(ref mut clave) = self.clave_aes {
+            clave.zeroize();
+        }
+    }
+}
+
+/// Pone permisos 0600 a un archivo (Unix). En otros sistemas no hace
+/// nada: ahí la protección del almacén depende del operador.
+#[cfg(unix)]
+fn fijar_0600(ruta: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn fijar_0600(_ruta: &Path) {}
+
+/// Prepara el directorio (crear + 0700 en Unix).
+fn preparar_directorio(directorio: &Path) -> Result<()> {
+    std::fs::create_dir_all(directorio)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(directorio, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Comprueba o registra el formato del almacén. Si ya existe un
+/// formato distinto al pedido, es un error: leer un almacén cifrado
+/// como texto (o al revés) no debe pasar en silencio.
+fn fijar_formato(directorio: &Path, formato: &str) -> Result<()> {
+    let ruta = directorio.join("formato");
+    if ruta.exists() {
+        let actual = std::fs::read_to_string(&ruta)?;
+        if actual.trim() != formato {
+            return Err(SelloError::Validacion(format!(
+                "el almacén en {} es '{}' y se pidió '{}'; usa el modo correcto o un directorio nuevo",
+                directorio.display(),
+                actual.trim(),
+                formato
+            )));
+        }
+        return Ok(());
+    }
+    std::fs::write(&ruta, formato)?;
+    fijar_0600(&ruta);
+    Ok(())
 }
 
 /// Registro almacenado con metadatos de integridad
@@ -58,20 +142,21 @@ struct RegistroAlmacen {
 }
 
 impl AlmacenSellos {
-    /// Crea o abre un almacén en el directorio especificado
+    /// Crea o abre un almacén en el directorio especificado.
+    ///
+    /// Modo texto (sin cifrar): solo para pruebas y funciones puras.
+    /// Para uso real, usar `abrir_cifrado`.
     pub fn abrir(directorio: impl AsRef<Path>) -> Result<Self> {
         let directorio = directorio.as_ref().to_path_buf();
-        std::fs::create_dir_all(&directorio)?;
-
-        let archivo_datos = directorio.join("sellos.dat");
-        let archivo_autorizados = directorio.join("autorizados.json");
-        let archivo_indice = directorio.join("sellos.idx");
+        preparar_directorio(&directorio)?;
+        fijar_formato(&directorio, FORMATO_TEXTO)?;
 
         let almacen = Self {
+            archivo_datos: directorio.join("sellos.dat"),
+            archivo_autorizados: directorio.join("autorizados.json"),
+            archivo_proteccion: directorio.join("proteccion.json"),
             directorio,
-            archivo_datos,
-            archivo_autorizados,
-            archivo_indice,
+            clave_aes: None,
         };
 
         // Verificar integridad al abrir
@@ -80,6 +165,158 @@ impl AlmacenSellos {
         }
 
         Ok(almacen)
+    }
+
+    /// Crea o abre un almacén cifrado.
+    ///
+    /// La clave AES-256 se deriva de la clave maestra con Argon2id y
+    /// un salt de 16 bytes guardado en `clave-salt` (creado en la
+    /// primera apertura; el salt no es secreto, la clave maestra sí).
+    /// Cada registro se cifra con su propio nonce aleatorio. Abrir con
+    /// otra clave maestra falla al verificar la cadena (los registros
+    /// no descifran), nunca se mezcla con otra identidad en silencio.
+    pub fn abrir_cifrado(directorio: impl AsRef<Path>, master: &ClaveMaestraDanio) -> Result<Self> {
+        let directorio = directorio.as_ref().to_path_buf();
+        preparar_directorio(&directorio)?;
+        fijar_formato(&directorio, FORMATO_CIFRADO)?;
+
+        let ruta_salt = directorio.join("clave-salt");
+        let salt: [u8; 16] = if ruta_salt.exists() {
+            let bytes = std::fs::read(&ruta_salt)?;
+            if bytes.len() != 16 {
+                return Err(SelloError::Validacion(
+                    "clave-salt corrupto: debe tener 16 bytes".to_string(),
+                ));
+            }
+            let mut salt = [0u8; 16];
+            salt.copy_from_slice(&bytes);
+            salt
+        } else {
+            let mut salt = [0u8; 16];
+            rand::rngs::OsRng.fill_bytes(&mut salt);
+            std::fs::write(&ruta_salt, salt)?;
+            fijar_0600(&ruta_salt);
+            salt
+        };
+
+        let clave_aes = master.derivar_clave_aes(&salt)?;
+
+        let almacen = Self {
+            archivo_datos: directorio.join("sellos.dat"),
+            archivo_autorizados: directorio.join("autorizados.enc"),
+            archivo_proteccion: directorio.join("proteccion.enc"),
+            directorio,
+            clave_aes: Some(clave_aes),
+        };
+
+        // Verificar integridad al abrir (descifra y valida la cadena).
+        if almacen.archivo_datos.exists() {
+            almacen.verificar_integridad()?;
+        }
+
+        Ok(almacen)
+    }
+
+    /// ¿Está este almacén cifrado?
+    pub fn es_cifrado(&self) -> bool {
+        self.clave_aes.is_some()
+    }
+
+    /// Cifra bytes: nonce aleatorio (12) || ciphertext+tag (AES-GCM).
+    fn cifrar_bytes(&self, plano: &[u8]) -> Result<Vec<u8>> {
+        let clave = self
+            .clave_aes
+            .as_ref()
+            .ok_or_else(|| SelloError::Validacion("el almacén no está cifrado".to_string()))?;
+        let mut nonce_bytes = [0u8; 12];
+        rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+        let cipher = Aes256Gcm::new_from_slice(clave)
+            .map_err(|e| SelloError::Crypto(format!("AES key: {e}")))?;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plano)
+            .map_err(|e| SelloError::Crypto(format!("AES-GCM encrypt: {e}")))?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Descifra un sobre nonce(12) || ciphertext+tag.
+    fn descifrar_bytes(&self, sobre: &[u8]) -> Result<Vec<u8>> {
+        let clave = self
+            .clave_aes
+            .as_ref()
+            .ok_or_else(|| SelloError::Validacion("el almacén no está cifrado".to_string()))?;
+        if sobre.len() < 12 + 16 {
+            return Err(SelloError::Validacion(
+                "registro cifrado demasiado corto".to_string(),
+            ));
+        }
+        let cipher = Aes256Gcm::new_from_slice(clave)
+            .map_err(|e| SelloError::Crypto(format!("AES key: {e}")))?;
+        cipher
+            .decrypt(Nonce::from_slice(&sobre[..12]), &sobre[12..])
+            .map_err(|e| SelloError::Crypto(format!("AES-GCM decrypt: {e}")))
+    }
+
+    /// Convierte una línea de `sellos.dat` a sus bytes planos: en
+    /// modo cifrado la línea es hex(nonce || ciphertext); en modo
+    /// texto es el JSON tal cual.
+    fn linea_a_bytes(&self, linea: &str) -> Result<Vec<u8>> {
+        if self.clave_aes.is_some() {
+            let sobre = hex::decode(linea.trim())
+                .map_err(|e| SelloError::Serializacion(format!("línea cifrada no es hex: {e}")))?;
+            self.descifrar_bytes(&sobre)
+        } else {
+            Ok(linea.as_bytes().to_vec())
+        }
+    }
+
+    /// Convierte bytes planos a línea para `sellos.dat`.
+    fn bytes_a_linea(&self, plano: &[u8]) -> Result<String> {
+        if self.clave_aes.is_some() {
+            Ok(hex::encode(self.cifrar_bytes(plano)?))
+        } else {
+            Ok(String::from_utf8_lossy(plano).into_owned())
+        }
+    }
+
+    /// Escribe un snapshot (autorizados / protección) de forma
+    /// atómica (temp + rename) y con permisos 0600. En modo cifrado
+    /// el contenido es hex(nonce || ciphertext); en modo texto, el
+    /// JSON tal cual.
+    fn escribir_snapshot(&self, ruta: &Path, contenido_json: &[u8]) -> Result<()> {
+        let bytes = if self.clave_aes.is_some() {
+            hex::encode(self.cifrar_bytes(contenido_json)?).into_bytes()
+        } else {
+            contenido_json.to_vec()
+        };
+        let ruta_temp = self.directorio.join(format!(
+            ".tmp-{}.{}",
+            ruta.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::write(&ruta_temp, bytes)?;
+        fijar_0600(&ruta_temp);
+        std::fs::rename(&ruta_temp, ruta)?;
+        Ok(())
+    }
+
+    /// Lee un snapshot escrito por `escribir_snapshot`.
+    fn leer_snapshot(&self, ruta: &Path) -> Result<Option<Vec<u8>>> {
+        if !ruta.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(ruta)?;
+        if self.clave_aes.is_some() {
+            let texto = String::from_utf8_lossy(&bytes);
+            let sobre = hex::decode(texto.trim()).map_err(|e| {
+                SelloError::Serializacion(format!("snapshot cifrado no es hex: {e}"))
+            })?;
+            Ok(Some(self.descifrar_bytes(&sobre)?))
+        } else {
+            Ok(Some(bytes))
+        }
     }
 
     /// Almacena un nuevo sello por *append*.
@@ -107,13 +344,14 @@ impl AlmacenSellos {
             hash_registro: self.calcular_hash_registro(sello, indice, hash_anterior)?,
         };
 
-        let mut linea = serde_json::to_string(&registro)?;
+        let mut linea = self.bytes_a_linea(serde_json::to_string(&registro)?.as_bytes())?;
         linea.push('\n');
 
         let mut archivo = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.archivo_datos)?;
+        fijar_0600(&self.archivo_datos);
         archivo.write_all(linea.as_bytes())?;
         archivo.sync_data()?;
 
@@ -151,7 +389,19 @@ impl AlmacenSellos {
                 break;
             }
 
-            let registro: RegistroAlmacen = match serde_json::from_str(linea) {
+            let plano = match self.linea_a_bytes(linea) {
+                Ok(p) => p,
+                Err(e) if es_ultima && !termina_completo => {
+                    // Última línea truncada (corte de energía): se
+                    // descarta, igual que en modo texto.
+                    let _ = e;
+                    break;
+                }
+                Err(e) => {
+                    return Err(SelloError::Serializacion(format!("Línea {}: {}", i + 1, e)));
+                }
+            };
+            let registro: RegistroAlmacen = match serde_json::from_slice(&plano) {
                 Ok(r) => r,
                 Err(e) if es_ultima && !termina_completo => {
                     // Defensivo: no debería llegar aquí dado el chequeo
@@ -160,9 +410,7 @@ impl AlmacenSellos {
                     let _ = e;
                     break;
                 }
-                Err(e) => {
-                    return Err(SelloError::Serializacion(format!("Línea {}: {}", i + 1, e)))
-                }
+                Err(e) => return Err(SelloError::Serializacion(format!("Línea {}: {}", i + 1, e))),
             };
 
             // Verificar índice
@@ -182,8 +430,11 @@ impl AlmacenSellos {
             }
 
             // Verificar hash del registro
-            let hash_calculado =
-                self.calcular_hash_registro(&registro.sello, registro.indice, &registro.hash_anterior)?;
+            let hash_calculado = self.calcular_hash_registro(
+                &registro.sello,
+                registro.indice,
+                &registro.hash_anterior,
+            )?;
 
             if hash_calculado != registro.hash_registro {
                 return Err(SelloError::Validacion(format!(
@@ -206,28 +457,42 @@ impl AlmacenSellos {
     /// número de firmantes registrados, no con el número de sellos) y
     /// cambia con poca frecuencia, así que el coste O(n) es aceptable
     /// y preferible a la complejidad de un formato incremental aquí.
+    /// En modo cifrado se guarda cifrado (`autorizados.enc`).
     pub fn guardar_autorizados(
         &self,
         autorizados: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     ) -> Result<()> {
         let json = serde_json::to_string_pretty(autorizados)?;
-        let archivo_temp = self
-            .directorio
-            .join(format!("autorizados.json.tmp.{}", std::process::id()));
-        std::fs::write(&archivo_temp, json)?;
-        std::fs::rename(&archivo_temp, &self.archivo_autorizados)?;
-        Ok(())
+        self.escribir_snapshot(&self.archivo_autorizados, json.as_bytes())
     }
 
     /// Carga el mapa de firmantes autorizados persistido, si existe.
     pub fn cargar_autorizados(
         &self,
     ) -> Result<std::collections::HashMap<String, std::collections::HashSet<String>>> {
-        if !self.archivo_autorizados.exists() {
-            return Ok(std::collections::HashMap::new());
+        match self.leer_snapshot(&self.archivo_autorizados)? {
+            None => Ok(std::collections::HashMap::new()),
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
         }
-        let contenido = std::fs::read_to_string(&self.archivo_autorizados)?;
-        Ok(serde_json::from_str(&contenido)?)
+    }
+
+    /// Persiste el estado de protección (conatus, intentos fallidos,
+    /// enfriamiento y damage_log cifrado) para que sobreviva al
+    /// reinicio. En modo cifrado el snapshot va cifrado; en modo
+    /// texto, en JSON plano (solo pruebas). Se llama tras cada
+    /// intento de sellado que cambia el estado.
+    pub fn guardar_proteccion(&self, estado: &EstadoProteccion) -> Result<()> {
+        let json = serde_json::to_string(estado)?;
+        self.escribir_snapshot(&self.archivo_proteccion, json.as_bytes())
+    }
+
+    /// Carga el estado de protección persistido, si existe.
+    /// `None` = nunca se guardó (primer arranque).
+    pub fn cargar_proteccion(&self) -> Result<Option<EstadoProteccion>> {
+        match self.leer_snapshot(&self.archivo_proteccion)? {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        }
     }
 
     /// Verifica la integridad completa del almacén
@@ -239,14 +504,21 @@ impl AlmacenSellos {
     ///
     /// Incluye la serialización canónica completa del sello para detectar
     /// cualquier alteración de campos (no solo cuerpo_hash y firma_notario).
+    ///
+    /// ADVERTENCIA: este hash es SHA3 sin clave. Detecta corrupción
+    /// accidental, NO falsificación: cualquiera que pueda escribir el
+    /// archivo puede recalcular el hash de un sello falso. La cadena
+    /// en disco debe protegerse con permisos del SO (directorio 0700,
+    /// archivos 0600) y la verificación criptográfica real es la firma
+    /// Ed25519 del notario (`verificar_sello`), no este hash.
     fn calcular_hash_registro(
         &self,
         sello: &Sello,
         indice: u64,
         hash_anterior: &str,
     ) -> Result<String> {
-        let sello_json = serde_json::to_string(sello)
-            .map_err(|e| SelloError::Serializacion(e.to_string()))?;
+        let sello_json =
+            serde_json::to_string(sello).map_err(|e| SelloError::Serializacion(e.to_string()))?;
         let datos = format!("{}:{}:{}", indice, hash_anterior, sello_json);
         Ok(to_hex(&sha3_256(datos.as_bytes())))
     }
@@ -310,6 +582,23 @@ impl NotarioPersistente {
         })
     }
 
+    /// Crea un nuevo notario persistente con almacén cifrado
+    /// (ver `AlmacenSellos::abrir_cifrado`). Modo de uso real.
+    pub fn nuevo_cifrado(
+        nombre: impl Into<String>,
+        directorio: impl AsRef<Path>,
+        master: &ClaveMaestraDanio,
+    ) -> Result<Self> {
+        let almacen = AlmacenSellos::abrir_cifrado(directorio, master)?;
+        let notario = crate::notario::Notario::nuevo(nombre);
+
+        Ok(Self {
+            notario,
+            almacen,
+            siguiente_indice: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
     /// Abre un notario existente, recuperando cadena y autorizaciones
     /// desde el almacén persistente.
     ///
@@ -333,6 +622,31 @@ impl NotarioPersistente {
         clave: crate::crypto::ClavePrivada,
     ) -> Result<Self> {
         let almacen = AlmacenSellos::abrir(directorio)?;
+        let sellos = almacen.cargar_todos()?;
+        let autorizados = almacen.cargar_autorizados()?;
+        let siguiente_indice = sellos.len() as u64;
+
+        let notario =
+            crate::notario::Notario::desde_clave_y_estado(nombre, clave, sellos, autorizados);
+
+        Ok(Self {
+            notario,
+            almacen,
+            siguiente_indice: std::sync::atomic::AtomicU64::new(siguiente_indice),
+        })
+    }
+
+    /// Abre un notario existente con almacén cifrado, recuperando
+    /// cadena y autorizaciones. Con otra clave maestra la apertura
+    /// falla (los registros no descifran): nunca se continúa la
+    /// cadena de otro notario en silencio.
+    pub fn abrir_cifrado(
+        nombre: impl Into<String>,
+        directorio: impl AsRef<Path>,
+        clave: crate::crypto::ClavePrivada,
+        master: &ClaveMaestraDanio,
+    ) -> Result<Self> {
+        let almacen = AlmacenSellos::abrir_cifrado(directorio, master)?;
         let sellos = almacen.cargar_todos()?;
         let autorizados = almacen.cargar_autorizados()?;
         let siguiente_indice = sellos.len() as u64;
@@ -441,7 +755,9 @@ mod tests {
             firma_notario: "firma012".to_string(),
         };
 
-        almacen.guardar(&sello, 0, crate::sello::GENESIS_HASH).unwrap();
+        almacen
+            .guardar(&sello, 0, crate::sello::GENESIS_HASH)
+            .unwrap();
 
         let cargados = almacen.cargar_todos().unwrap();
         assert_eq!(cargados.len(), 1);
@@ -465,7 +781,9 @@ mod tests {
             firma_notario: "firma012".to_string(),
         };
 
-        almacen.guardar(&sello, 0, crate::sello::GENESIS_HASH).unwrap();
+        almacen
+            .guardar(&sello, 0, crate::sello::GENESIS_HASH)
+            .unwrap();
 
         // Alterar el archivo directamente
         let ruta = temp.path().join("sellos.dat");
@@ -532,6 +850,126 @@ mod tests {
         assert_eq!(recuperado, mapa);
     }
 
+    fn sello_prueba(id: &str) -> Sello {
+        Sello {
+            evento_id: id.to_string(),
+            aceptado: true,
+            razon: "atestado".to_string(),
+            timestamp: 1234567890,
+            hash_contenido: "abc123".to_string(),
+            firmante_pub: "pub456".to_string(),
+            sello_anterior: crate::sello::GENESIS_HASH.to_string(),
+            cuerpo_hash: "hash789".to_string(),
+            firma_notario: "firma012".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_almacen_cifrado_redondo_y_reinicio() {
+        use crate::proteccion::ClaveMaestraDanio;
+        let temp = TempDir::new().unwrap();
+        let master = ClaveMaestraDanio::generar();
+        {
+            let almacen = AlmacenSellos::abrir_cifrado(temp.path(), &master).unwrap();
+            assert!(almacen.es_cifrado());
+            almacen
+                .guardar(&sello_prueba("test-1"), 0, crate::sello::GENESIS_HASH)
+                .unwrap();
+            let mut mapa: std::collections::HashMap<String, std::collections::HashSet<String>> =
+                std::collections::HashMap::new();
+            mapa.entry("p1".to_string())
+                .or_default()
+                .insert("pub-1".to_string());
+            almacen.guardar_autorizados(&mapa).unwrap();
+            let mut prot = crate::proteccion::EstadoProteccion::nuevo();
+            prot.intentos_fallidos = 2;
+            prot.conatus = 2.56;
+            almacen.guardar_proteccion(&prot).unwrap();
+            // En disco no debe verse nada en claro.
+            let crudo = std::fs::read_to_string(temp.path().join("sellos.dat")).unwrap();
+            assert!(!crudo.contains("test-1"), "la cadena debe ir cifrada");
+            assert!(!crudo.contains("abc123"));
+        }
+        // Reapertura con la MISMA clave maestra: todo se recupera.
+        let almacen2 = AlmacenSellos::abrir_cifrado(temp.path(), &master).unwrap();
+        let cargados = almacen2.cargar_todos().unwrap();
+        assert_eq!(cargados.len(), 1);
+        assert_eq!(cargados[0].evento_id, "test-1");
+        let aut = almacen2.cargar_autorizados().unwrap();
+        assert!(aut["p1"].contains("pub-1"));
+        let prot = almacen2.cargar_proteccion().unwrap().unwrap();
+        assert_eq!(prot.intentos_fallidos, 2);
+        assert!((prot.conatus - 2.56).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_almacen_cifrado_clave_equivocada_falla() {
+        use crate::proteccion::ClaveMaestraDanio;
+        let temp = TempDir::new().unwrap();
+        let master = ClaveMaestraDanio::generar();
+        {
+            let almacen = AlmacenSellos::abrir_cifrado(temp.path(), &master).unwrap();
+            almacen
+                .guardar(&sello_prueba("test-1"), 0, crate::sello::GENESIS_HASH)
+                .unwrap();
+        }
+        let otra = ClaveMaestraDanio::generar();
+        assert!(AlmacenSellos::abrir_cifrado(temp.path(), &otra).is_err());
+    }
+
+    #[test]
+    fn test_almacen_formato_no_se_mezcla() {
+        use crate::proteccion::ClaveMaestraDanio;
+        let temp = TempDir::new().unwrap();
+        let master = ClaveMaestraDanio::generar();
+        {
+            let _ = AlmacenSellos::abrir_cifrado(temp.path(), &master).unwrap();
+        }
+        // Ese directorio ya es cifrado: abrirlo como texto debe fallar.
+        assert!(AlmacenSellos::abrir(temp.path()).is_err());
+        let temp2 = TempDir::new().unwrap();
+        {
+            let _ = AlmacenSellos::abrir(temp2.path()).unwrap();
+        }
+        // Y al revés también.
+        assert!(AlmacenSellos::abrir_cifrado(temp2.path(), &master).is_err());
+    }
+
+    #[test]
+    fn test_proteccion_persiste_en_modo_texto() {
+        let temp = TempDir::new().unwrap();
+        let almacen = AlmacenSellos::abrir(temp.path()).unwrap();
+        assert!(almacen.cargar_proteccion().unwrap().is_none());
+        let mut prot = crate::proteccion::EstadoProteccion::nuevo();
+        prot.intentos_fallidos = 3;
+        almacen.guardar_proteccion(&prot).unwrap();
+        let leido = almacen.cargar_proteccion().unwrap().unwrap();
+        assert_eq!(leido.intentos_fallidos, 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_permisos_directorio_y_archivos() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let almacen = AlmacenSellos::abrir(temp.path()).unwrap();
+        almacen
+            .guardar(&sello_prueba("test-1"), 0, crate::sello::GENESIS_HASH)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(temp.path().join("sellos.dat"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
     #[test]
     fn test_notario_persistente_sobrevive_reinicio() {
         // Verifica el gap corregido: la cadena, el estado de replay y
@@ -589,7 +1027,10 @@ mod tests {
         let sello2 = notario2
             .sellar_archivo(&evento2, &firma2, &ingeniero.clave_publica())
             .unwrap();
-        assert!(sello2.aceptado, "la autorización debía sobrevivir el reinicio");
+        assert!(
+            sello2.aceptado,
+            "la autorización debía sobrevivir el reinicio"
+        );
 
         // 3) La protección contra replay cubre eventos de ANTES del
         //    reinicio: repetir evt-1 debe seguir siendo replay.
@@ -597,7 +1038,11 @@ mod tests {
             .crear_evento_archivo(b"contenido-v1", "p1", Some("evt-1".into()))
             .unwrap();
         let sello_replay = notario2
-            .sellar_archivo(&evento1_repetido, &firma1_repetida, &ingeniero.clave_publica())
+            .sellar_archivo(
+                &evento1_repetido,
+                &firma1_repetida,
+                &ingeniero.clave_publica(),
+            )
             .unwrap();
         assert!(!sello_replay.aceptado);
         assert_eq!(sello_replay.razon, "replay_detectado");

@@ -12,6 +12,9 @@ env:
 jobs:
   check-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        crate: [sello-integridad-rust, sidecar]
     steps:
       - uses: actions/checkout@v5
 
@@ -22,12 +25,17 @@ jobs:
 
       - name: Caché de Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.crate }}
 
       - name: Verificar formato
+        working-directory: ${{ matrix.crate }}
         run: cargo fmt --all -- --check
 
       - name: Clippy (sin warnings)
+        working-directory: ${{ matrix.crate }}
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Ejecutar pruebas
+        working-directory: ${{ matrix.crate }}
         run: cargo test --all-targets --verbose

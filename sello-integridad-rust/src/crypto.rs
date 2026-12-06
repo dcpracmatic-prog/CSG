@@ -14,7 +14,6 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SIGNATURE_LENGTH};
 use rand::rngs::OsRng;
 use sha3::{Digest, Sha3_256};
-use zeroize::Zeroize;
 
 use crate::error::{Result, SelloError};
 
@@ -130,13 +129,13 @@ pub struct ClavePrivada {
     secret: SigningKey,
 }
 
-// Asegurar que la clave se borre al liberar.
-// SigningKey no implementa Zeroize directamente en todas las versiones,
-// así que sobrescribimos explícitamente los bytes crudos.
+// El borrado real lo hace `SigningKey` (ed25519-dalek 2.x, feature
+// `zeroize` por defecto: ZeroizeOnDrop). El código anterior zeroizaba
+// solo una COPIA devuelta por `to_bytes()` y no aportaba nada.
 impl Drop for ClavePrivada {
     fn drop(&mut self) {
-        let mut bytes = self.secret.to_bytes();
-        bytes.zeroize();
+        // Intencionadamente vacío: SigningKey::drop (ZeroizeOnDrop)
+        // corre justo después y borra el material secreto.
     }
 }
 
@@ -165,14 +164,10 @@ impl ClavePrivada {
     /// Crea desde bytes de clave privada (para importación)
     ///
     /// # Seguridad
-    /// Los bytes de entrada se borran después de usar
+    /// Esta función NO borra los bytes de entrada: el llamador es
+    /// dueño de ese buffer y debe zeroizarlo él mismo tras llamar.
     pub fn from_bytes(bytes: &[u8; SECRET_KEY_LENGTH]) -> Result<Self> {
         let secret = SigningKey::from_bytes(bytes);
-
-        // Borrar la copia local de los bytes de entrada
-        let mut bytes_copy = *bytes;
-        bytes_copy.zeroize();
-
         Ok(Self { secret })
     }
 

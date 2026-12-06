@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{to_hex, ClavePublica, FirmaBytes};
+use crate::crypto::{ClavePublica, FirmaBytes};
 use crate::error::Result;
 use crate::evento::CuerpoSello;
 
@@ -183,8 +183,8 @@ pub fn verificar_sello(
     };
 
     // Verificar encadenamiento si se proporcionó
-    let encadenamiento_correcto = sello_anterior_esperado
-        .map(|esperado| sello.verificar_encadenamiento(esperado));
+    let encadenamiento_correcto =
+        sello_anterior_esperado.map(|esperado| sello.verificar_encadenamiento(esperado));
 
     let checks = ChecksVerificacion {
         cuerpo_no_alterado,
@@ -195,6 +195,10 @@ pub fn verificar_sello(
     // Todo válido = todos los checks true (ignorando None)
     let todo_valido = checks.cuerpo_no_alterado
         && checks.firma_notario_valida
+        // Un sello rechazado (aceptado=false) nunca es "todo válido",
+        // aunque su firma sea correcta: la firma solo prueba que el
+        // notario lo emitió, no que lo aceptó.
+        && sello.aceptado
         && checks.encadenamiento_correcto.unwrap_or(true);
 
     Ok(ReporteVerificacion {
@@ -214,14 +218,7 @@ mod tests {
         let notario_key = ClavePrivada::generar();
         let notario_pub = ClavePublica::from(&notario_key);
 
-        let cuerpo = CuerpoSello::nuevo(
-            "evt-1",
-            true,
-            "",
-            "hash123",
-            "firmante-pub",
-            GENESIS_HASH,
-        );
+        let cuerpo = CuerpoSello::nuevo("evt-1", true, "", "hash123", "firmante-pub", GENESIS_HASH);
 
         // El notario real (ver Notario::emitir_sello) firma el HASH
         // hexadecimal del cuerpo, no el JSON canónico del cuerpo. Los
@@ -245,14 +242,7 @@ mod tests {
         let notario_key = ClavePrivada::generar();
         let notario_pub = ClavePublica::from(&notario_key);
 
-        let cuerpo = CuerpoSello::nuevo(
-            "evt-1",
-            true,
-            "",
-            "hash123",
-            "firmante-pub",
-            GENESIS_HASH,
-        );
+        let cuerpo = CuerpoSello::nuevo("evt-1", true, "", "hash123", "firmante-pub", GENESIS_HASH);
 
         let cuerpo_hash = cuerpo.hash_hex().unwrap();
         let firma = notario_key.firmar(cuerpo_hash.as_bytes());
@@ -272,14 +262,7 @@ mod tests {
         let notario_key = ClavePrivada::generar();
         let notario_pub_hex = notario_key.clave_publica_hex();
 
-        let cuerpo = CuerpoSello::nuevo(
-            "evt-1",
-            true,
-            "",
-            "hash123",
-            "firmante-pub",
-            GENESIS_HASH,
-        );
+        let cuerpo = CuerpoSello::nuevo("evt-1", true, "", "hash123", "firmante-pub", GENESIS_HASH);
 
         let cuerpo_hash = cuerpo.hash_hex().unwrap();
         let firma = notario_key.firmar(cuerpo_hash.as_bytes());

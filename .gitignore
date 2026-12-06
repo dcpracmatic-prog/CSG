@@ -1,4 +1,9 @@
-/target/
+**/target/
 **/*.rs.bk
 *.swp
 .env
+.env.local
+*.key
+*.pem
+**/datos-notario/
+**/csg-secretos/

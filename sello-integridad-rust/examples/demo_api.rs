@@ -5,7 +5,10 @@ use sello_integridad::{
 };
 
 fn main() {
-    println!("=== Demo API sello_integridad v{} ===\n", sello_integridad::VERSION);
+    println!(
+        "=== Demo API sello_integridad v{} ===\n",
+        sello_integridad::VERSION
+    );
 
     // 1. Flujo clásico (Notario sin protección)
     println!("[1] Flujo clásico Notario + Firmante");
@@ -21,7 +24,11 @@ fn main() {
         .sellar_evento(&evento, &firma, &ingeniero.clave_publica())
         .expect("sellar");
     assert!(sello.aceptado);
-    println!("  Sello aceptado: evento_id={}, cuerpo_hash={}...", sello.evento_id, &sello.cuerpo_hash[..16]);
+    println!(
+        "  Sello aceptado: evento_id={}, cuerpo_hash={}...",
+        sello.evento_id,
+        &sello.cuerpo_hash[..16]
+    );
 
     let reporte = verificar_sello(&sello, &notario.clave_publica_hex(), None).expect("verificar");
     assert!(reporte.todo_valido);
@@ -33,6 +40,7 @@ fn main() {
         umbral_ruptura: 3,
         factor_endurecimiento: 1.6,
         retardo_base_ms: 0,
+        enfriamiento_ms: 30_000,
     };
     let master = ClaveMaestraDanio::generar();
     let np = NotarioProtegido::con_politica("Notario Protegido", politica, Some(master));
@@ -43,7 +51,9 @@ fn main() {
         let (ev, fi) = atacante
             .crear_evento_archivo(b"ataque", "p1", Some(format!("atk-{i}")))
             .unwrap();
-        let s = np.sellar_evento(&ev, &fi, &atacante.clave_publica()).unwrap();
+        let s = np
+            .sellar_evento(&ev, &fi, &atacante.clave_publica())
+            .unwrap();
         assert!(!s.aceptado);
         println!(
             "  Intento fallido {i}: razon={}, conatus={:.3}, rota={}",
@@ -71,6 +81,7 @@ fn main() {
             umbral_ruptura: 10,
             factor_endurecimiento: 1.6,
             retardo_base_ms: 0,
+            enfriamiento_ms: 30_000,
         },
         None,
     );
@@ -82,7 +93,10 @@ fn main() {
     let s = np2.sellar_evento(&ev, &fi, &leg.clave_publica()).unwrap();
     assert!(s.aceptado);
     assert!((np2.conatus() - 1.0).abs() < 1e-9);
-    println!("  Sello legítimo OK, conatus permanece en {:.1}\n", np2.conatus());
+    println!(
+        "  Sello legítimo OK, conatus permanece en {:.1}\n",
+        np2.conatus()
+    );
 
     println!("=== API verificada correctamente ===");
 }

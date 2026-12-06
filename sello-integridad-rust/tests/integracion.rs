@@ -78,7 +78,11 @@ fn test_ataque_suplantacion_fallido() {
         .unwrap();
 
     let sello_fraude = notario
-        .sellar_archivo(&evento_malicioso, &firma_atacante, &atacante.clave_publica())
+        .sellar_archivo(
+            &evento_malicioso,
+            &firma_atacante,
+            &atacante.clave_publica(),
+        )
         .unwrap();
 
     // Debe ser rechazado
@@ -153,12 +157,14 @@ fn test_deteccion_alteracion_posterior() {
         .unwrap();
 
     // Verificar que el contenido no fue alterado
-    let hash_actual = sello_integridad::crypto::to_hex(&sello_integridad::crypto::sha3_256(contenido_original));
+    let hash_actual =
+        sello_integridad::crypto::to_hex(&sello_integridad::crypto::sha3_256(contenido_original));
     assert_eq!(hash_actual, sello.hash_contenido);
 
     // Si el contenido cambia, el hash no coincide
     let contenido_modificado = b"contenido modificado del plano";
-    let hash_modificado = sello_integridad::crypto::to_hex(&sello_integridad::crypto::sha3_256(contenido_modificado));
+    let hash_modificado =
+        sello_integridad::crypto::to_hex(&sello_integridad::crypto::sha3_256(contenido_modificado));
     assert_ne!(hash_modificado, sello.hash_contenido);
 }
 
@@ -205,7 +211,11 @@ fn test_exportar_cadena() {
     // Emitir varios sellos
     for i in 0..5 {
         let (evento, firma) = ingeniero
-            .crear_evento_archivo(format!("content-{}", i).as_bytes(), "p1", Some(format!("e{}", i)))
+            .crear_evento_archivo(
+                format!("content-{}", i).as_bytes(),
+                "p1",
+                Some(format!("e{}", i)),
+            )
             .unwrap();
 
         notario

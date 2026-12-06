@@ -60,9 +60,15 @@ fn parece_evento_serializado(value: &serde_json::Value) -> bool {
     let Some(obj) = value.as_object() else {
         return false;
     };
-    ["evento_id", "hash_contenido", "tipo", "proyecto_id", "timestamp"]
-        .iter()
-        .all(|campo| obj.contains_key(*campo))
+    [
+        "evento_id",
+        "hash_contenido",
+        "tipo",
+        "proyecto_id",
+        "timestamp",
+    ]
+    .iter()
+    .all(|campo| obj.contains_key(*campo))
 }
 
 impl Notario {
@@ -188,17 +194,19 @@ impl Notario {
         estado
             .autorizados
             .entry(proyecto_id.into())
-            .or_insert_with(HashSet::new)
+            .or_default()
             .insert(clave_publica_hex.into());
     }
 
-    /// Verifica si un firmante está autorizado para un proyecto
-    fn es_autorizado(&self, proyecto_id: &str, clave_publica_hex: &str) -> bool {
-        let estado = self.estado.read();
+    /// Revoca un firmante autorizado para un proyecto. Devuelve `true`
+    /// si estaba registrado. Sin esto, una clave comprometida quedaba
+    /// autorizada para siempre.
+    pub fn revocar_firmante_autorizado(&self, proyecto_id: &str, clave_publica_hex: &str) -> bool {
+        let mut estado = self.estado.write();
         estado
             .autorizados
-            .get(proyecto_id)
-            .map(|set| set.contains(clave_publica_hex))
+            .get_mut(proyecto_id)
+            .map(|set| set.remove(clave_publica_hex))
             .unwrap_or(false)
     }
 
@@ -365,40 +373,50 @@ impl Notario {
         proyecto_id: &str,
         hash_contenido: &str,
     ) -> Result<Sello> {
-        // Verificar replay (liberar el guard de lectura antes de emitir_sello,
-        // que necesita el candado de escritura; de lo contrario se produce deadlock).
-        let es_replay = {
-            let estado = self.estado.read();
-            estado.vistos.contains(evento_id)
-        };
-        if es_replay {
-            return self.emitir_sello(
-                evento_id,
-                false,
-                "replay_detectado",
-                hash_contenido,
-                clave_publica_hex,
-            );
-        }
-
-        // Verificar autorización
-        if !self.es_autorizado(proyecto_id, clave_publica_hex) {
-            return self.emitir_sello(
-                evento_id,
-                false,
-                "firmante_no_autorizado",
-                hash_contenido,
-                clave_publica_hex,
-            );
-        }
-
-        // Marcar como visto y emitir sello aceptado
+        // Comprobación de replay + autorización + inserción en `vistos`
+        // bajo UN SOLO candado de escritura. Antes, la comprobación se
+        // hacía con candado de lectura y la inserción después, en otro
+        // candado: dos hilos con el mismo evento_id podían pasar los
+        // dos la comprobación y sellar los dos como aceptados.
+        let autorizado;
         {
             let mut estado = self.estado.write();
+            if estado.vistos.contains(evento_id) {
+                drop(estado);
+                return self.emitir_sello(
+                    evento_id,
+                    false,
+                    "replay_detectado",
+                    hash_contenido,
+                    clave_publica_hex,
+                );
+            }
+            autorizado = estado
+                .autorizados
+                .get(proyecto_id)
+                .map(|set| set.contains(clave_publica_hex))
+                .unwrap_or(false);
+            if !autorizado {
+                drop(estado);
+                return self.emitir_sello(
+                    evento_id,
+                    false,
+                    "firmante_no_autorizado",
+                    hash_contenido,
+                    clave_publica_hex,
+                );
+            }
             estado.vistos.insert(evento_id.to_string());
         }
+        let _ = autorizado;
 
-        self.emitir_sello(evento_id, true, "atestado", hash_contenido, clave_publica_hex)
+        self.emitir_sello(
+            evento_id,
+            true,
+            "atestado",
+            hash_contenido,
+            clave_publica_hex,
+        )
     }
 
     /// Emite un sello (interno)
@@ -470,11 +488,8 @@ impl Notario {
         let mut anterior_esperado: Option<String> = None;
 
         for sello in &estado.sellos {
-            let reporte = crate::sello::verificar_sello(
-                sello,
-                &notario_pub,
-                anterior_esperado.as_deref(),
-            )?;
+            let reporte =
+                crate::sello::verificar_sello(sello, &notario_pub, anterior_esperado.as_deref())?;
             anterior_esperado = Some(sello.cuerpo_hash.clone());
             reportes.push(reporte);
         }
@@ -663,15 +678,18 @@ mod tests {
 
 use crate::error::SelloError;
 use crate::proteccion::{
-    fingerprint_intento, ClaveMaestraDanio, GestorProteccion, PoliticaConatus, EstadoProteccion,
+    fingerprint_intento, ClaveMaestraDanio, EstadoProteccion, GestorProteccion, PoliticaConatus,
 };
 
-/// Notario envuelto con política de conatus y ruptura estructural.
+/// Notario envuelto con política de conatus y enfriamiento temporal.
 ///
 /// Los intentos fallidos (firma inválida, firmante no autorizado, replay)
 /// incrementan el conatus, registran una huella cifrada (AES-GCM + Argon2)
-/// y, tras el umbral, invalidan permanentemente la capacidad de emitir
-/// sellos aceptados hasta una recuperación fuera de banda.
+/// y, tras el umbral, ponen la estructura en ENFRIAMIENTO temporal:
+/// deja de emitir sellos aceptados durante `enfriamiento_ms` y luego se
+/// recupera sola. Nunca es un cerrojo irreversible (decisión de Arturo,
+/// 2026-12-06): un error transitorio o de validación no envenena el
+/// proceso hasta el reinicio.
 pub struct NotarioProtegido {
     inner: Notario,
     proteccion: GestorProteccion,
@@ -698,6 +716,37 @@ impl NotarioProtegido {
         }
     }
 
+    /// Crea un notario protegido con una clave ya cargada (del usuario).
+    pub fn desde_clave(
+        nombre: impl Into<String>,
+        clave: ClavePrivada,
+        politica: PoliticaConatus,
+        master: Option<ClaveMaestraDanio>,
+    ) -> Self {
+        Self {
+            inner: Notario::desde_clave(nombre, clave),
+            proteccion: GestorProteccion::nuevo(politica, master),
+        }
+    }
+
+    /// Restaura un notario protegido desde una cadena y autorizaciones
+    /// ya verificadas. El estado de conatus/enfriamiento se restaura
+    /// aparte con `restaurar_proteccion` (el llamador lo lee del
+    /// almacén); si no se restaura, empieza en 1.0 / 0 fallos.
+    pub fn desde_clave_y_estado(
+        nombre: impl Into<String>,
+        clave: ClavePrivada,
+        politica: PoliticaConatus,
+        master: Option<ClaveMaestraDanio>,
+        sellos: Vec<Sello>,
+        autorizados: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    ) -> Self {
+        Self {
+            inner: Notario::desde_clave_y_estado(nombre, clave, sellos, autorizados),
+            proteccion: GestorProteccion::nuevo(politica, master),
+        }
+    }
+
     pub fn nombre(&self) -> &str {
         self.inner.nombre()
     }
@@ -719,8 +768,26 @@ impl NotarioProtegido {
             .registrar_firmante_autorizado(proyecto_id, clave_publica_hex)
     }
 
+    /// Snapshot de firmantes autorizados (para persistirlo con la cadena).
+    pub fn autorizados_snapshot(
+        &self,
+    ) -> std::collections::HashMap<String, std::collections::HashSet<String>> {
+        self.inner.autorizados_snapshot()
+    }
+
     pub fn estructura_rota(&self) -> bool {
         self.proteccion.estructura_rota()
+    }
+
+    /// Milisegundos que quedan de enfriamiento (0 si no hay).
+    pub fn enfriamiento_restante_ms(&self) -> u64 {
+        self.proteccion.enfriamiento_restante_ms()
+    }
+
+    /// Restaura el estado de protección persistido (conatus,
+    /// damage_log, enfriamiento) tras un reinicio.
+    pub fn restaurar_proteccion(&self, estado: EstadoProteccion) {
+        self.proteccion.restaurar_estado(estado)
     }
 
     pub fn conatus(&self) -> f64 {
@@ -738,15 +805,18 @@ impl NotarioProtegido {
 
     /// Sella un evento aplicando la política de protección.
     ///
-    /// Si la estructura está rota, rechaza de inmediato.
-    /// Los fallos de verificación/autorización registran daño y pueden
-    /// activar la ruptura.
+    /// Si la estructura está en enfriamiento temporal, rechaza de
+    /// inmediato (se recupera sola al expirar). Los fallos de
+    /// verificación/autorización registran daño y pueden activar el
+    /// enfriamiento.
     pub fn sellar_evento(
         &self,
         evento: &Evento,
         firma: &FirmaBytes,
         firmante_pub: &ClavePublica,
     ) -> Result<Sello> {
+        // Revisar primero: si el enfriamiento expiró, se recupera
+        // sola y este intento procede normal.
         if self.proteccion.estructura_rota() {
             return Err(SelloError::EstructuraRota);
         }
@@ -860,8 +930,10 @@ mod tests_protegido {
             umbral_ruptura: 3,
             factor_endurecimiento: 1.6,
             retardo_base_ms: 0, // sin sleep en tests
+            enfriamiento_ms: 60_000,
         };
-        let notario = NotarioProtegido::con_politica("Test", politica, Some(ClaveMaestraDanio::generar()));
+        let notario =
+            NotarioProtegido::con_politica("Test", politica, Some(ClaveMaestraDanio::generar()));
         let firmante = Firmante::generar("ing");
         // NO registramos al firmante -> cada intento será rechazado
 
@@ -878,12 +950,51 @@ mod tests_protegido {
 
         assert!(notario.estructura_rota());
         assert!(notario.conatus() > 1.0);
+        assert!(notario.enfriamiento_restante_ms() > 0);
 
-        // Tras ruptura, cualquier intento devuelve EstructuraRota
+        // En enfriamiento, cualquier intento devuelve EstructuraRota
         let err = notario
             .sellar_evento(&evento, &firma, &firmante.clave_publica())
             .unwrap_err();
         assert!(matches!(err, SelloError::EstructuraRota));
+    }
+
+    #[test]
+    fn test_notario_protegido_enfriamiento_se_recupera_solo() {
+        // Tras expirar el enfriamiento, el notario vuelve a sellar
+        // sin intervención externa (decisión de Arturo, 2026-12-06).
+        let politica = PoliticaConatus {
+            umbral_ruptura: 2,
+            factor_endurecimiento: 1.6,
+            retardo_base_ms: 0,
+            enfriamiento_ms: 50,
+        };
+        let notario =
+            NotarioProtegido::con_politica("Test", politica, Some(ClaveMaestraDanio::generar()));
+        let firmante = Firmante::generar("ing");
+        notario.registrar_firmante_autorizado("p1", firmante.clave_publica_hex());
+        // Dos fallos con otro firmante no autorizado -> enfriamiento.
+        let atacante = Firmante::generar("atacante");
+        let (evento_malo, firma_mala) = atacante
+            .crear_evento_archivo(b"mala", "p1", Some("e-mala".into()))
+            .unwrap();
+        for _ in 0..2 {
+            let sello = notario
+                .sellar_evento(&evento_malo, &firma_mala, &atacante.clave_publica())
+                .unwrap();
+            assert!(!sello.aceptado);
+        }
+        assert!(notario.estructura_rota());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!notario.estructura_rota());
+        // El legítimo vuelve a sellar sin reiniciar nada.
+        let (evento, firma) = firmante
+            .crear_evento_archivo(b"buena", "p1", Some("e-buena".into()))
+            .unwrap();
+        let sello = notario
+            .sellar_evento(&evento, &firma, &firmante.clave_publica())
+            .unwrap();
+        assert!(sello.aceptado);
     }
 
     #[test]
@@ -892,6 +1003,7 @@ mod tests_protegido {
             umbral_ruptura: 5,
             factor_endurecimiento: 1.6,
             retardo_base_ms: 0,
+            enfriamiento_ms: 30_000,
         };
         let notario = NotarioProtegido::con_politica("Test", politica, None);
         let firmante = Firmante::generar("ing");

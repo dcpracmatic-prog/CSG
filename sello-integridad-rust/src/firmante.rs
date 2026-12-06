@@ -75,12 +75,7 @@ impl Firmante {
         let hash_contenido = to_hex(&sha3_256(contenido));
         let eid = evento_id.unwrap_or_else(|| hash_contenido[..16].to_string());
 
-        let evento = Evento::nuevo(
-            eid,
-            hash_contenido,
-            TipoEvento::Archivo,
-            proyecto_id,
-        );
+        let evento = Evento::nuevo(eid, hash_contenido, TipoEvento::Archivo, proyecto_id);
 
         let firma = self.firmar_evento(&evento)?;
         Ok((evento, firma))
@@ -134,12 +129,7 @@ mod tests {
     #[test]
     fn test_firmar_evento() {
         let firmante = Firmante::generar("Test");
-        let evento = Evento::nuevo(
-            "evt-1",
-            "hash123",
-            TipoEvento::Archivo,
-            "proyecto-x",
-        );
+        let evento = Evento::nuevo("evt-1", "hash123", TipoEvento::Archivo, "proyecto-x");
 
         let firma = firmante.firmar_evento(&evento).unwrap();
         assert!(!firma.to_hex().is_empty());
@@ -165,5 +155,11 @@ mod tests {
         // Verificar que el hash coincide
         let hash_esperado = to_hex(&sha3_256(contenido));
         assert_eq!(evento.hash_contenido, hash_esperado);
+
+        // Y que la firma que crea el evento verifica con la clave pública.
+        let canonico = evento.a_canonico().unwrap();
+        assert!(firmante
+            .clave_publica()
+            .verificar(&canonico, &firma.to_signature()));
     }
 }

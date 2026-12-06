@@ -12,6 +12,7 @@ fn main() {
         umbral_ruptura: 3,
         factor_endurecimiento: 1.6,
         retardo_base_ms: 0,
+        enfriamiento_ms: 30_000,
     };
     let master = ClaveMaestraDanio::generar();
     let notario = NotarioProtegido::con_politica("Empresa Demo", politica, Some(master));
@@ -19,7 +20,11 @@ fn main() {
 
     notario.registrar_firmante_autorizado("proyecto-x", ingeniero.clave_publica_hex());
     println!("Notario: {}", notario.nombre());
-    println!("Firmante: {} ({})", ingeniero.nombre(), &ingeniero.clave_publica_hex()[..16]);
+    println!(
+        "Firmante: {} ({})",
+        ingeniero.nombre(),
+        &ingeniero.clave_publica_hex()[..16]
+    );
     println!("Conatus inicial: {:.2}\n", notario.conatus());
 
     // 1) Sellado legítimo
@@ -31,13 +36,19 @@ fn main() {
         .sellar_evento(&evento, &firma, &ingeniero.clave_publica())
         .expect("sellar");
     assert!(sello.aceptado);
-    println!("[OK] Sello legítimo aceptado (evento_id={})", sello.evento_id);
+    println!(
+        "[OK] Sello legítimo aceptado (evento_id={})",
+        sello.evento_id
+    );
     println!("     conatus tras éxito: {:.2}", notario.conatus());
 
     // 2) Verificación independiente
     let reporte = verificar_sello(&sello, &notario.clave_publica_hex(), None).expect("verificar");
     assert!(reporte.todo_valido);
-    println!("[OK] Verificación independiente: todo_valido={}\n", reporte.todo_valido);
+    println!(
+        "[OK] Verificación independiente: todo_valido={}\n",
+        reporte.todo_valido
+    );
 
     // 3) Intentos fallidos hasta ruptura
     let atacante = Firmante::generar("Atacante");

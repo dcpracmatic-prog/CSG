@@ -87,8 +87,8 @@ impl Evento {
     /// - No hay espacios en blanco significativos
     /// - Los números se representan sin ambigüedad
     pub fn a_canonico(&self) -> Result<Vec<u8>> {
-        let json_value = serde_json::to_value(self)
-            .map_err(|e| SelloError::Serializacion(e.to_string()))?;
+        let json_value =
+            serde_json::to_value(self).map_err(|e| SelloError::Serializacion(e.to_string()))?;
 
         Ok(json_canonico(&json_value).into_bytes())
     }
@@ -155,8 +155,8 @@ impl CuerpoSello {
 
     /// Serializa a JSON canónico
     pub fn a_canonico(&self) -> Result<Vec<u8>> {
-        let json_value = serde_json::to_value(self)
-            .map_err(|e| SelloError::Serializacion(e.to_string()))?;
+        let json_value =
+            serde_json::to_value(self).map_err(|e| SelloError::Serializacion(e.to_string()))?;
 
         Ok(json_canonico(&json_value).into_bytes())
     }
@@ -179,14 +179,9 @@ mod tests {
 
     #[test]
     fn test_evento_canonico_determinista() {
-        let evento = Evento::nuevo(
-            "test-1",
-            "abc123",
-            TipoEvento::Archivo,
-            "proyecto-x",
-        )
-        .con_metadato("autor", "Arturo")
-        .con_metadato("version", "1.0");
+        let evento = Evento::nuevo("test-1", "abc123", TipoEvento::Archivo, "proyecto-x")
+            .con_metadato("autor", "Arturo")
+            .con_metadato("version", "1.0");
 
         let canonico1 = evento.a_canonico().unwrap();
         let canonico2 = evento.a_canonico().unwrap();
@@ -207,14 +202,7 @@ mod tests {
 
     #[test]
     fn test_cuerpo_sello_canonico() {
-        let cuerpo = CuerpoSello::nuevo(
-            "evt-1",
-            true,
-            "",
-            "hash123",
-            "pubkey456",
-            "anterior789",
-        );
+        let cuerpo = CuerpoSello::nuevo("evt-1", true, "", "hash123", "pubkey456", "anterior789");
 
         let canonico = cuerpo.a_canonico().unwrap();
         assert!(!canonico.is_empty());

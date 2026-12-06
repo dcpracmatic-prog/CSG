@@ -37,9 +37,11 @@ pub mod crypto;
 pub mod error;
 pub mod evento;
 pub mod firmante;
+pub mod identidad;
 pub mod notario;
 pub mod persistencia;
 pub mod proteccion;
+pub mod secretos;
 pub mod sello;
 
 // Re-exports principales para API limpia
@@ -47,11 +49,11 @@ pub use crypto::{ClavePrivada, ClavePublica, FirmaBytes};
 pub use error::{Result, SelloError};
 pub use evento::{CuerpoSello, Evento, TipoEvento};
 pub use firmante::Firmante;
+pub use identidad::{ArxivId, Atribucion, OrcidId, PaperMetadata};
 pub use notario::{Notario, NotarioProtegido};
 pub use persistencia::{AlmacenSellos, NotarioPersistente};
-pub use proteccion::{
-    ClaveMaestraDanio, EstadoProteccion, GestorProteccion, PoliticaConatus,
-};
+pub use proteccion::{ClaveMaestraDanio, EstadoProteccion, GestorProteccion, PoliticaConatus};
+pub use secretos::{ErrorSecretos, ModoSecretos, SecretosUsuario};
 pub use sello::{verificar_sello, ReporteVerificacion, Sello, GENESIS_HASH};
 
 // Versión de la crate
