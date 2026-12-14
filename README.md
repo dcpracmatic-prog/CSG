@@ -132,13 +132,8 @@ KMS/HSM de ninguna empresa): la atribución va en
 
 ## Licencia
 
-Este repositorio se distribuye bajo la **Elastic License 2.0** (ELv2).
+Este repositorio se distribuye bajo la licencia **Apache 2.0**.
 Consulte el archivo [LICENSE](LICENSE) para el texto completo.
-
-Resumen de limitaciones ELv2:
-- No ofrecer el software a terceros como servicio alojado/gestionado.
-- No eludir funcionalidad de claves de licencia ni ocultar avisos.
-- No eliminar avisos de licencia o copyright.
 
 ## Seguridad
 

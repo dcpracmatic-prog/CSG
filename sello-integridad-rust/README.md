@@ -91,5 +91,5 @@ cargo run --example demo_api
 
 ## License
 
-Elastic License 2.0 — see [LICENSE](../LICENSE).
+Apache License 2.0 — see [LICENSE](LICENSE).
 
